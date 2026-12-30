@@ -5,6 +5,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 import store
+from ml_predictor import load_model, predict
 from engine import compute_focus, zone_of, advice, W_CO2, W_TEMP, W_HUM
 
 st.set_page_config(page_title="FACET", page_icon="🧭", layout="wide")
@@ -32,7 +33,7 @@ PKT = timezone(timedelta(hours=5))
 PARAMS = {"co2": ("CO₂", "ppm", "#0D9488"), "temp": ("Temperature", "°C", "#4A7FC1"), "hum": ("Humidity", "% RH", "#8B6FB5")}
 RANGES = {"15 minutes": 900, "1 hour": 3600, "6 hours": 21600, "24 hours": 86400, "All": 1e10}
 PAGES = ["Overview", "Environmental analytics", "Focus score analysis", "Recommendations",
-         "Environmental sessions", "Alerts", "Device health", "Settings", "About the project"]
+         "Environmental sessions", "Alerts", "Device health", "Settings", "About the project", "Machine learning"]
 fmt = lambda t: datetime.fromtimestamp(t, PKT).strftime("%d %b %H:%M:%S")
 
 st.sidebar.title("FACET")
@@ -280,7 +281,44 @@ def about(d, r):
                 "- Validation against user focus ratings: still to be done.\n"
                 "- The score does not measure cognition and is not a clinical assessment.")
 
-VIEWS = dict(zip(PAGES, [overview, analytics, analysis, recommendations, sessions, alerts, health, None, about]))
+get_model = st.cache_resource(load_model)
+
+def ml_page(d, r):
+    model, rep = get_model()
+    best = rep["best"]
+    st.info("Predicts whether a room is occupied, from CO₂, temperature and humidity. It is separate from the Focus Score "
+            "and says nothing about concentration or comfort.")
+    label, p, outside = predict(model, rep, r["co2"], r["temp"], r["hum"])
+    a, b, c = st.columns(3)
+    a.metric("ML prediction", label)
+    b.metric("Model estimate of 'occupied'", f"{p:.0%}")
+    c.metric("Rule-based category", zone_of(r["score"])[0])
+    st.caption(f"Model: {best}. Input: {'SIMULATED' if src == 'sim' else 'HARDWARE'} reading from {fmt(r['ts'])} "
+               f"(CO₂ {r['co2']:.0f} ppm, {r['temp']:.1f} °C, {r['hum']:.0f}% RH).")
+    if outside: st.warning(f"Outside the training range: {', '.join(outside)}. Do not rely on this prediction.")
+    st.subheader("Evaluation on unseen time periods")
+    table = [{"Model": n, "Cross-validation F1": round(v["cv_f1"], 3), "Test set": t,
+              **{k.title(): round(x[k], 3) for k in ("accuracy", "precision", "recall", "f1")}}
+             for n, v in rep["results"].items() for t, x in v["tests"].items()]
+    table += [{"Model": "Baseline (always empty)", "Test set": t, **{k.title(): round(x[k], 3) for k in ("accuracy", "precision", "recall", "f1")}}
+              for t, x in rep["baseline"].items()]
+    st.dataframe(pd.DataFrame(table), hide_index=True, use_container_width=True)
+    st.subheader(f"Confusion matrices: {best}")
+    for col, (name, x) in zip(st.columns(2), rep["results"][best]["tests"].items()):
+        f = go.Figure(go.Heatmap(z=x["confusion"], x=["Predicted empty", "Predicted occupied"], y=["Empty", "Occupied"],
+                                 text=x["confusion"], texttemplate="%{text}", colorscale="Teal", showscale=False))
+        f.update_layout(title=name, height=280, margin=dict(l=10, r=10, t=40, b=10), paper_bgcolor="white", font_color="#14283F")
+        f.update_yaxes(autorange="reversed")
+        col.plotly_chart(f, use_container_width=True, theme=None, key=f"cm{name}")
+    st.subheader("Feature importance")
+    f = go.Figure(go.Bar(x=list(rep["importance"]), y=list(rep["importance"].values()), marker_color="#0D9488"))
+    f.update_layout(height=260, yaxis_title="Drop in F1 when shuffled", margin=dict(l=10, r=10, t=10, b=10),
+                    paper_bgcolor="white", plot_bgcolor="white", font_color="#14283F")
+    st.plotly_chart(f, use_container_width=True, theme=None, key="imp")
+    st.caption("Data: UCI Occupancy Detection (Candanedo, CC BY 4.0), one office room, February 2015. Training ranges: "
+               + ", ".join(f"{k} {lo:.0f}–{hi:.0f}" for k, (lo, hi) in rep["ranges"].items()) + ".")
+
+VIEWS = dict(zip(PAGES, [overview, analytics, analysis, recommendations, sessions, alerts, health, None, about, ml_page]))
 
 @st.fragment(run_every=2)
 def feed():  # keeps simulation and recording running on every page
