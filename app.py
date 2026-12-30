@@ -30,6 +30,25 @@ page = st.sidebar.radio("Workspace", PAGES, key="page")
 mode = st.sidebar.radio("Data source", ["Simulated live feed", "MQTT hardware"])
 src = "sim" if mode.startswith("Sim") else "mqtt"
 
+def fill_gaps(window=3600):
+    """Simulated mode only: fill periods in the last hour when no tab was recording."""
+    now = time.time()
+    r = store.rows("SELECT * FROM readings WHERE source='sim' AND ts>=:t ORDER BY ts", t=now - window - 86400)
+    if not r: return
+    new = []
+    for a, b in zip(r, r[1:] + [{**r[-1], "ts": now}]):
+        start, gap = max(a["ts"], now - window), b["ts"] - max(a["ts"], now - window)
+        if b["ts"] - a["ts"] <= 10 or gap <= 8: continue
+        n = int(gap // 8) + 1
+        for i in range(1, n):
+            ts = start + gap*i/n
+            f = (ts - a["ts"]) / (b["ts"] - a["ts"])
+            v = {k: a[k] + (b[k] - a[k])*f + random.gauss(0, sd) for k, sd in [("co2", 12), ("temp", .08), ("hum", .3)]}
+            new.append({"ts": ts, "d": a["device_id"], **v, "sc": compute_focus(v["co2"], v["temp"], v["hum"])[0]})
+    if new:
+        with store.db.begin() as c:
+            c.execute(store.text("INSERT INTO readings VALUES (:ts,'sim',:d,:co2,:temp,:hum,:sc)"), new)
+
 def simulate():
     s = store.settings()
     last = store.rows("SELECT * FROM readings WHERE source='sim' ORDER BY ts DESC LIMIT 1")
@@ -198,7 +217,9 @@ VIEWS = dict(zip(PAGES, [overview, analytics, analysis, recommendations, session
 
 @st.fragment(run_every=2)
 def feed():  # keeps simulation and recording running on every page
-    if src == "sim": simulate()
+    if src == "sim":
+        fill_gaps()
+        simulate()
 
 def body():
     s = store.settings()
