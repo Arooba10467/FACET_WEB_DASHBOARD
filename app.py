@@ -13,6 +13,7 @@ html,body,[class*="st-"]:not([data-testid="stIconMaterial"]){font-family:Inter,s
 [data-testid="stSidebar"]{background:#14283F} [data-testid="stSidebar"] :is(p,label,h1,h2,span){color:#E6EEF5}
 [data-testid="stVerticalBlockBorderWrapper"],[data-testid="stMetric"]{background:#fff;border-radius:12px}
 [data-testid="stMetric"]{border:1px solid #E2E8EE;padding:14px}
+[data-testid="stMetric"] *{color:#14283F !important}
 </style>""", unsafe_allow_html=True)
 
 PKT = timezone(timedelta(hours=5))
@@ -45,11 +46,14 @@ def history(seconds=1e10):
     return d
 
 def chart(d, col, title, color, height=260):
-    d = d.iloc[::max(1, len(d)//1500)]
-    f = go.Figure(go.Scatter(x=d.time, y=d[col], line=dict(color=color, width=2)))
+    step = max(1, len(d)//1500)
+    d = d.iloc[::step]
+    y = d[col].mask(d.ts.diff() > 10*step)  # break the line where nothing was recorded
+    f = go.Figure(go.Scatter(x=d.time, y=y, line=dict(color=color, width=2)))
     f.update_layout(title=title, height=height, margin=dict(l=10, r=10, t=40, b=10),
                     paper_bgcolor="white", plot_bgcolor="white", font_color="#14283F", uirevision=col)
-    f.update_yaxes(gridcolor="#E9EEF2")
+    f.update_yaxes(gridcolor="#E9EEF2", automargin=True)
+    f.update_xaxes(automargin=True)
     st.plotly_chart(f, use_container_width=True, theme=None, key=f"{page}-{col}")
 
 def gauge(score):
@@ -88,7 +92,13 @@ def analytics(d, r):
     if d.empty: return st.info("No readings in this range.")
     for k, (name, unit, color) in PARAMS.items(): chart(d, k, f"{name} ({unit})", color)
     st.subheader("Time in each zone")
-    st.bar_chart(d.score.map(lambda x: zone_of(x)[0]).value_counts(normalize=True) * 100)
+    share = d.score.map(lambda x: zone_of(x)[0]).value_counts(normalize=True) * 100
+    zones = ["Optimal", "Acceptable", "Degraded", "Poor"]
+    bar = go.Figure(go.Bar(x=zones, y=[share.get(z, 0) for z in zones],
+                           marker_color=["#0D9488", "#B8922E", "#C9702F", "#B23A3A"]))
+    bar.update_layout(height=260, margin=dict(l=10, r=10, t=10, b=10), paper_bgcolor="white",
+                      plot_bgcolor="white", font_color="#14283F", yaxis_title="% of readings")
+    st.plotly_chart(bar, use_container_width=True, theme=None)
     st.dataframe(d[["time", "co2", "temp", "hum", "score"]].tail(200).iloc[::-1].round(1), hide_index=True, use_container_width=True)
 
 def analysis(d, r):
@@ -190,7 +200,7 @@ def body():
     elif not r or time.time() - r["ts"] > s["stale_after"]: st.error("No live hardware data. Any values shown are old.")
     else: st.success(f"Live hardware data from {r['device_id']}")
     st.caption(s["room"])
-    if r is None and page != "Device health": return st.write("No readings in the last 24 hours.")
+    if r is None and page != "Device health": return st.write("No readings in the last 24 hours." + (" Hardware mode needs mqtt_receiver.py running and writing to the same database." if src == "mqtt" else ""))
     VIEWS[page](d, r)
 
 feed()
