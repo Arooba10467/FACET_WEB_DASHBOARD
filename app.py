@@ -14,6 +14,7 @@ html,body,[class*="st-"]:not([data-testid="stIconMaterial"]){font-family:Inter,s
 [data-testid="stVerticalBlockBorderWrapper"],[data-testid="stMetric"]{background:#fff;border-radius:12px}
 [data-testid="stMetric"]{border:1px solid #E2E8EE;padding:14px}
 [data-testid="stMetric"] *{color:#14283F !important}
+[data-stale="true"],.element-container,.stElementContainer{opacity:1 !important;transition:none !important}
 </style>""", unsafe_allow_html=True)
 
 PKT = timezone(timedelta(hours=5))
@@ -39,13 +40,18 @@ def simulate():
     store.add("sim", s["device_id"], step(p["co2"], 850, 25, 420, 1950),
               step(p["temp"], 24, .15, 17, 33), step(p["hum"], 52, .6, 22, 88))
 
+def cut():  # charts advance in 10-second steps, so they are not redrawn on every reading
+    return time.time() // 10 * 10
+
 def history(seconds=1e10):
     d = pd.DataFrame(store.rows("SELECT * FROM readings WHERE source=:s AND ts>=:t ORDER BY ts",
-                                s=src, t=time.time() - seconds))
+                                s=src, t=cut() - seconds))
     if len(d): d["time"] = pd.to_datetime(d.ts, unit="s", utc=True).dt.tz_convert(PKT)
     return d
 
-def chart(d, col, title, color, height=260):
+def chart(d, col, title, color, height=260, spark=False):
+    d = d[d.ts < cut()]
+    if d.empty: return st.caption("Chart starts in a few seconds.")
     step = max(1, len(d)//1500)
     d = d.iloc[::step]
     y = d[col].mask(d.ts.diff() > 10*step)  # break the line where nothing was recorded
@@ -54,30 +60,32 @@ def chart(d, col, title, color, height=260):
                     paper_bgcolor="white", plot_bgcolor="white", font_color="#14283F", uirevision=col)
     f.update_yaxes(gridcolor="#E9EEF2", automargin=True)
     f.update_xaxes(automargin=True)
-    st.plotly_chart(f, use_container_width=True, theme=None, key=f"{page}-{col}")
+    if spark:
+        f.update_layout(margin=dict(l=4, r=4, t=4, b=4))
+        f.update_xaxes(visible=False); f.update_yaxes(visible=False)
+    st.plotly_chart(f, use_container_width=True, theme=None, key=f"{page}-{col}",
+                    config={"displayModeBar": False, "staticPlot": spark})
 
 def gauge(score):
     zone, color = zone_of(score)
-    f = go.Figure(go.Pie(values=[score, 100-score], hole=.82, sort=False, direction="clockwise",
-                         marker_colors=[color, "#E3EFEC"], textinfo="none", hoverinfo="skip"))
-    f.update_layout(height=220, showlegend=False, margin=dict(l=5, r=5, t=5, b=5), paper_bgcolor="white",
-                    annotations=[dict(text=f"<b>{int(score)}</b><br><span style='font-size:13px'>{zone}</span>",
-                                      showarrow=False, font=dict(size=42, color="#14283F"))])
-    st.plotly_chart(f, use_container_width=True, theme=None, key=f"{page}-gauge")
+    st.markdown(f"""<div style="background:#fff;border-radius:12px;padding:14px">
+<div style="width:180px;height:180px;margin:auto;border-radius:50%;display:flex;align-items:center;justify-content:center;background:conic-gradient({color} {score}%,#E3EFEC 0)">
+<div style="width:146px;height:146px;border-radius:50%;background:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#14283F">
+<b style="font-size:44px;line-height:1">{int(score)}</b><span style="color:{color}">{zone}</span></div></div></div>""", unsafe_allow_html=True)
 
 def overview(d, r):
     s = store.settings()
     a, *cols = st.columns([1.6, 1, 1, 1])
-    with a.container(border=True): gauge(r["score"])
+    with a: gauge(r["score"])
     ok = {"co2": r["co2"] <= s["co2_max"], "temp": s["temp_min"] <= r["temp"] <= s["temp_max"],
           "hum": s["hum_min"] <= r["hum"] <= s["hum_max"]}
     for col, (k, (name, unit, color)), comfort in zip(cols, PARAMS.items(), compute_focus(r["co2"], r["temp"], r["hum"])[1:]):
         with col:
             st.metric(f"{name} ({unit})", f"{r[k]:.1f}" if k == "temp" else f"{r[k]:.0f}")
             st.caption(("🟢 In target" if ok[k] else "🟠 Out of target") + f" · comfort {comfort:.0f}/100")
-            chart(d.tail(60), k, "", color, 120)
+            chart(d[d.ts < cut()].tail(60), k, "", color, 90, spark=True)
     left, right = st.columns([2.2, 1])
-    with left: chart(d.tail(1800), "score", "Focus Score, recent readings", "#0D9488")
+    with left: chart(d[d.ts < cut()].tail(1800), "score", "Focus Score, recent readings", "#0D9488")
     with right.container(border=True):
         name, val, tip = advice(r)[0]
         st.subheader("Keep the good air flowing" if r["score"] >= 80 else f"Check {name}")
@@ -92,7 +100,7 @@ def analytics(d, r):
     if d.empty: return st.info("No readings in this range.")
     for k, (name, unit, color) in PARAMS.items(): chart(d, k, f"{name} ({unit})", color)
     st.subheader("Time in each zone")
-    share = d.score.map(lambda x: zone_of(x)[0]).value_counts(normalize=True) * 100
+    share = d[d.ts < cut()].score.map(lambda x: zone_of(x)[0]).value_counts(normalize=True) * 100
     zones = ["Optimal", "Acceptable", "Degraded", "Poor"]
     bar = go.Figure(go.Bar(x=zones, y=[share.get(z, 0) for z in zones],
                            marker_color=["#0D9488", "#B8922E", "#C9702F", "#B23A3A"]))
