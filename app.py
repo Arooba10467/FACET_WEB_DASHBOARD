@@ -20,10 +20,10 @@ html,body,[class*="st-"]:not([data-testid="stIconMaterial"]){font-family:Inter,s
 [data-testid="stMetric"]{border:1px solid #E2E8EE;padding:14px}
 [data-testid="stMetric"] *{color:#14283F !important}
 [data-stale="true"],.element-container,.stElementContainer{opacity:1 !important;transition:none !important}
-[data-testid="stSidebar"] [role="radiogroup"] label{width:100%;padding:7px 10px;border-radius:8px}
-[data-testid="stSidebar"] [role="radiogroup"] label>div:first-child{display:none}
-[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked){background:#1F4254}
-[data-testid="stSidebar"] label:has(input:checked) p{color:#5EEAD4;font-weight:600}
+.st-key-page [role="radiogroup"] label{width:100%;padding:7px 10px;border-radius:8px}
+.st-key-page [role="radiogroup"] label>div:first-child{display:none}
+.st-key-page [role="radiogroup"] label:has(input:checked){background:#1F4254}
+.st-key-page label:has(input:checked) p{color:#5EEAD4;font-weight:600}
 .top{display:flex;justify-content:space-between;background:#fff;color:#14283F;border:1px solid #E2E8EE;border-radius:12px;padding:12px 18px}
 .top b{padding:2px 12px;border-radius:20px;font-size:13px}
 </style>""", unsafe_allow_html=True)
@@ -209,15 +209,28 @@ def sessions(d, r):
             st.download_button("Export CSV", x.drop(columns="time").to_csv(index=False), f"session_{i+1}.csv", key=f"dl{i}")
     st.download_button("Export all readings (CSV)", everything.drop(columns="time").to_csv(index=False), f"facet_{src}.csv")
 
+def acknowledge(ts=None, kind=None):
+    if ts is None: store.run("UPDATE alerts SET ack=1 WHERE source=:s", s=src)
+    else: store.run("UPDATE alerts SET ack=1 WHERE source=:s AND ts=:t AND kind=:k", s=src, t=ts, k=kind)
+    st.toast("Alert acknowledged")
+
 def alerts(d, r):
     a = store.rows("SELECT * FROM alerts WHERE source=:s ORDER BY ts DESC LIMIT 200", s=src)
-    open_ = [x for x in a if x["cleared"] is None]
-    st.metric("Active alerts", len(open_))
-    for x in open_: st.warning(f"{x['kind']} since {fmt(x['ts'])} (triggered at {x['value']:.0f})")
-    if st.button("Acknowledge all"): store.run("UPDATE alerts SET ack=1 WHERE source=:s", s=src); st.rerun()
+    new = [x for x in a if not x["ack"]]
+    x1, x2 = st.columns(2)
+    x1.metric("Active conditions", sum(x["cleared"] is None for x in a))
+    x2.metric("Not yet acknowledged", len(new))
+    st.button("Acknowledge all", on_click=acknowledge, disabled=not new, key="ack_all")
+    for x in new[:5]:
+        left, right = st.columns([4, 1])
+        state = "still active" if x["cleared"] is None else "now cleared"
+        left.warning(f"{x['kind']} at {fmt(x['ts'])}, value {x['value']:.0f} ({state})")
+        right.button("Acknowledge", on_click=acknowledge, args=(x["ts"], x["kind"]), key=f"ack{x['ts']}{x['kind']}")
+    if not new: st.success("No alerts waiting for acknowledgement.")
+    st.subheader("Alert history")
     st.dataframe([{"Time": fmt(x["ts"]), "Alert": x["kind"], "Value": round(x["value"], 1),
                    "Status": "Active" if x["cleared"] is None else f"Cleared {fmt(x['cleared'])}",
-                   "Acknowledged": bool(x["ack"])} for x in a], use_container_width=True)
+                   "Acknowledged": "Yes" if x["ack"] else "No"} for x in a], use_container_width=True)
 
 def health(d, r):
     s, hb = store.settings(), store.get("heartbeat")
@@ -284,6 +297,9 @@ def body():
                      ("LIVE HARDWARE", "#E3F6E8", "#166534") if live else ("NO LIVE HARDWARE DATA", "#FDE8E8", "#991B1B"))
     st.markdown(f'<div class="top"><span>{escape(s["room"])} · {fmt(time.time())}</span>'
                 f'<b style="background:{bg};color:{fg}">{label}</b></div>', unsafe_allow_html=True)
+    if src == "mqtt" and not live:
+        st.info("Hardware mode is selected, but no sensor data is arriving. It needs the Wemos publishing to an MQTT broker "
+                "and mqtt_receiver.py writing to the same database as this app. Choose 'Simulated live feed' for a demo.")
     if r is None and page != "Device health": return st.write("No readings in the last 24 hours." + (" Hardware mode needs mqtt_receiver.py running and writing to the same database." if src == "mqtt" else ""))
     VIEWS[page](d, r)
 
