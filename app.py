@@ -1,4 +1,5 @@
 import random, time
+from html import escape
 from datetime import datetime, timezone, timedelta
 import pandas as pd
 import plotly.graph_objects as go
@@ -7,6 +8,10 @@ import store
 from engine import compute_focus, zone_of, advice, W_CO2, W_TEMP, W_HUM
 
 st.set_page_config(page_title="FACET", page_icon="🧭", layout="wide")
+# fallback light theme if .streamlit/config.toml is missing from the deployment
+for k, v in {"base": "light", "primaryColor": "#0D9488", "backgroundColor": "#F4F7F9",
+             "secondaryBackgroundColor": "#FFFFFF", "textColor": "#14283F"}.items():
+    st._config.set_option(f"theme.{k}", v)
 st.markdown("""<style>
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
 html,body,[class*="st-"]:not([data-testid="stIconMaterial"]){font-family:Inter,sans-serif}
@@ -15,13 +20,19 @@ html,body,[class*="st-"]:not([data-testid="stIconMaterial"]){font-family:Inter,s
 [data-testid="stMetric"]{border:1px solid #E2E8EE;padding:14px}
 [data-testid="stMetric"] *{color:#14283F !important}
 [data-stale="true"],.element-container,.stElementContainer{opacity:1 !important;transition:none !important}
+[data-testid="stSidebar"] [role="radiogroup"] label{width:100%;padding:7px 10px;border-radius:8px}
+[data-testid="stSidebar"] [role="radiogroup"] label>div:first-child{display:none}
+[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked){background:#1F4254}
+[data-testid="stSidebar"] label:has(input:checked) p{color:#5EEAD4;font-weight:600}
+.top{display:flex;justify-content:space-between;background:#fff;color:#14283F;border:1px solid #E2E8EE;border-radius:12px;padding:12px 18px}
+.top b{padding:2px 12px;border-radius:20px;font-size:13px}
 </style>""", unsafe_allow_html=True)
 
 PKT = timezone(timedelta(hours=5))
 PARAMS = {"co2": ("CO₂", "ppm", "#0D9488"), "temp": ("Temperature", "°C", "#4A7FC1"), "hum": ("Humidity", "% RH", "#8B6FB5")}
 RANGES = {"15 minutes": 900, "1 hour": 3600, "6 hours": 21600, "24 hours": 86400, "All": 1e10}
 PAGES = ["Overview", "Environmental analytics", "Focus score analysis", "Recommendations",
-         "Environmental sessions", "Alerts", "Device health", "Settings"]
+         "Environmental sessions", "Alerts", "Device health", "Settings", "About the project"]
 fmt = lambda t: datetime.fromtimestamp(t, PKT).strftime("%d %b %H:%M:%S")
 
 st.sidebar.title("FACET")
@@ -139,6 +150,20 @@ def analysis(d, r):
         st.caption("Each reading is converted to 0–100 by straight-line interpolation between fixed points, then weighted. "
                    "Zones: Optimal ≥80, Acceptable ≥60, Degraded ≥35, otherwise Poor.")
     chart(d.tail(1800), "score", "Focus Score history", "#0D9488")
+    st.subheader("What-if explorer")
+    st.caption("Try any conditions. These values are not recorded.")
+    x, y, z = st.columns(3)
+    co2 = x.slider("CO₂ (ppm)", 400, 2000, 800, 10, key="w_co2")
+    temp = y.slider("Temperature (°C)", 16.0, 60.0, 23.0, .5, key="w_temp")
+    hum = z.slider("Humidity (%)", 20, 95, 50, key="w_hum")
+    score = compute_focus(co2, temp, hum)[0]
+    st.metric("What-if Focus Score", f"{score:.1f} · {zone_of(score)[0]}")
+    xs = list(range(400, 2001, 20))
+    f = go.Figure(go.Scatter(x=xs, y=[compute_focus(v, temp, hum)[0] for v in xs], line_color="#0D9488"))
+    f.add_scatter(x=[co2], y=[score], mode="markers", marker=dict(size=12, color="#14283F"))
+    f.update_layout(title="Score as CO₂ changes", height=260, showlegend=False, margin=dict(l=10, r=10, t=40, b=10),
+                    paper_bgcolor="white", plot_bgcolor="white", font_color="#14283F")
+    st.plotly_chart(f, use_container_width=True, theme=None, key="whatif")
 
 def recommendations(d, r):
     if r["score"] >= 80: st.success("Conditions are in the Optimal zone. No action needed.")
@@ -151,14 +176,30 @@ def sessions(d, r):
     active = store.get(f"active_{src}")
     if active:
         st.info(f"Recording '{active['name']}' since {fmt(active['start'])}")
+        rating = st.radio("How focused did you feel? (answer before ending)", [1, 2, 3, 4, 5], index=None, horizontal=True)
         if st.button("End session"):
-            store.put(f"sessions_{src}", store.get(f"sessions_{src}", []) + [{**active, "end": time.time()}])
+            store.put(f"sessions_{src}", store.get(f"sessions_{src}", []) + [{**active, "end": time.time(), "rating": rating}])
             store.put(f"active_{src}", None); st.rerun()
     else:
         name = st.text_input("Session name", "Study session")
         if st.button("Start session", type="primary"):
             store.put(f"active_{src}", {"name": name, "start": time.time()}); st.rerun()
     everything = history()
+    summary = []
+    for q in store.get(f"sessions_{src}", []):
+        x = everything[everything.ts.between(q["start"], q["end"])]
+        if len(x): summary.append({"Session": q["name"], "Start": fmt(q["start"]), "Self-rating": q.get("rating"),
+                                   **{f"Avg {k}": round(x[k].mean(), 1) for k in ("score", "co2", "temp", "hum")}})
+    if summary:
+        t = pd.DataFrame(summary)
+        st.subheader("Score compared with self-rating")
+        st.dataframe(t, hide_index=True, use_container_width=True)
+        st.download_button("Export session summary (CSV)", t.to_csv(index=False), f"facet_{src}_summary.csv")
+        rated = t.dropna(subset=["Self-rating"])
+        if len(rated) >= 3: st.plotly_chart(
+            go.Figure(go.Scatter(x=rated["Avg score"], y=rated["Self-rating"], mode="markers", marker=dict(size=11, color="#0D9488")),
+                      layout=dict(height=260, xaxis_title="Average Focus Score", yaxis_title="Self-rating (1–5)")),
+            use_container_width=True)
     for i, s in reversed(list(enumerate(store.get(f"sessions_{src}", [])))):
         x = everything[everything.ts.between(s["start"], s["end"])]
         if x.empty: continue
@@ -213,7 +254,20 @@ def settings_page():
                 if not n["alerts_on"]: store.run("UPDATE alerts SET cleared=:t WHERE cleared IS NULL", t=time.time())
                 st.success("Settings saved")
 
-VIEWS = dict(zip(PAGES, [overview, analytics, analysis, recommendations, sessions, alerts, health]))
+def about(d, r):
+    st.subheader("Problem and aim")
+    st.write("Indoor air and comfort conditions are easy to overlook while studying. FACET monitors CO₂, temperature and "
+             "humidity and summarises them as an environmental suitability score from 0 to 100.")
+    st.subheader("Architecture")
+    st.graphviz_chart('digraph{rankdir=LR;node[shape=box,style="rounded,filled",fillcolor="#E3F4F1"];'
+        '"MH-Z19C + SHT30"->"Wemos D1 Mini"->"MQTT broker"->"Python receiver"->"Database"->"Streamlit dashboard"}')
+    st.subheader("Current status and limitations")
+    st.markdown("- Dashboard and Focus Score engine: working with simulated data.\n"
+                "- Hardware integration: code written, not yet tested on the device.\n"
+                "- Validation against user focus ratings: still to be done.\n"
+                "- The score does not measure cognition and is not a clinical assessment.")
+
+VIEWS = dict(zip(PAGES, [overview, analytics, analysis, recommendations, sessions, alerts, health, None, about]))
 
 @st.fragment(run_every=2)
 def feed():  # keeps simulation and recording running on every page
@@ -225,16 +279,18 @@ def body():
     s = store.settings()
     d = history(86400)
     r = d.iloc[-1].to_dict() if len(d) else None
-    if src == "sim": st.info("Simulated data. No hardware is connected.")
-    elif not r or time.time() - r["ts"] > s["stale_after"]: st.error("No live hardware data. Any values shown are old.")
-    else: st.success(f"Live hardware data from {r['device_id']}")
-    st.caption(s["room"])
+    live = r is not None and time.time() - r["ts"] <= s["stale_after"]
+    label, bg, fg = (("SIMULATED DATA", "#E3F4F1", "#0F766E") if src == "sim" else
+                     ("LIVE HARDWARE", "#E3F6E8", "#166534") if live else ("NO LIVE HARDWARE DATA", "#FDE8E8", "#991B1B"))
+    st.markdown(f'<div class="top"><span>{escape(s["room"])} · {fmt(time.time())}</span>'
+                f'<b style="background:{bg};color:{fg}">{label}</b></div>', unsafe_allow_html=True)
     if r is None and page != "Device health": return st.write("No readings in the last 24 hours." + (" Hardware mode needs mqtt_receiver.py running and writing to the same database." if src == "mqtt" else ""))
     VIEWS[page](d, r)
 
 feed()
 st.title(page)
-if page == "Settings": settings_page()
+if page == "About the project": about(None, None)
+elif page == "Settings": settings_page()
 elif page == "Environmental sessions": body()  # no auto-refresh, so typing is not interrupted
 else: st.fragment(run_every=2)(body)()
 st.caption("An environmental suitability indicator. It does not measure cognition or give clinical advice.")
