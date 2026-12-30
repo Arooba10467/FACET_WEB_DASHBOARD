@@ -1,0 +1,201 @@
+import random, time
+from datetime import datetime, timezone, timedelta
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+import store
+from engine import compute_focus, zone_of, advice, W_CO2, W_TEMP, W_HUM
+
+st.set_page_config(page_title="FACET", page_icon="🧭", layout="wide")
+st.markdown("""<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
+html,body,[class*="st-"]:not([data-testid="stIconMaterial"]){font-family:Inter,sans-serif}
+[data-testid="stSidebar"]{background:#14283F} [data-testid="stSidebar"] :is(p,label,h1,h2,span){color:#E6EEF5}
+[data-testid="stVerticalBlockBorderWrapper"],[data-testid="stMetric"]{background:#fff;border-radius:12px}
+[data-testid="stMetric"]{border:1px solid #E2E8EE;padding:14px}
+</style>""", unsafe_allow_html=True)
+
+PKT = timezone(timedelta(hours=5))
+PARAMS = {"co2": ("CO₂", "ppm", "#0D9488"), "temp": ("Temperature", "°C", "#4A7FC1"), "hum": ("Humidity", "% RH", "#8B6FB5")}
+RANGES = {"15 minutes": 900, "1 hour": 3600, "6 hours": 21600, "24 hours": 86400, "All": 1e10}
+PAGES = ["Overview", "Environmental analytics", "Focus score analysis", "Recommendations",
+         "Environmental sessions", "Alerts", "Device health", "Settings"]
+fmt = lambda t: datetime.fromtimestamp(t, PKT).strftime("%d %b %H:%M:%S")
+
+st.sidebar.title("FACET")
+if "goto" in st.session_state: st.session_state.page = st.session_state.pop("goto")
+page = st.sidebar.radio("Workspace", PAGES, key="page")
+mode = st.sidebar.radio("Data source", ["Simulated live feed", "MQTT hardware"])
+src = "sim" if mode.startswith("Sim") else "mqtt"
+
+def simulate():
+    s = store.settings()
+    last = store.rows("SELECT * FROM readings WHERE source='sim' ORDER BY ts DESC LIMIT 1")
+    if last and time.time() - last[0]["ts"] < 1.9: return
+    p = last[0] if last else {"co2": 600, "temp": 23, "hum": 50}
+    # random walk with a gentle pull back to typical indoor values
+    step = lambda v, mid, n, lo, hi: min(hi, max(lo, v + (mid - v)*0.01 + random.gauss(0, n)))
+    store.add("sim", s["device_id"], step(p["co2"], 850, 25, 420, 1950),
+              step(p["temp"], 24, .15, 17, 33), step(p["hum"], 52, .6, 22, 88))
+
+def history(seconds=1e10):
+    d = pd.DataFrame(store.rows("SELECT * FROM readings WHERE source=:s AND ts>=:t ORDER BY ts",
+                                s=src, t=time.time() - seconds))
+    if len(d): d["time"] = pd.to_datetime(d.ts, unit="s", utc=True).dt.tz_convert(PKT)
+    return d
+
+def chart(d, col, title, color, height=260):
+    d = d.iloc[::max(1, len(d)//1500)]
+    f = go.Figure(go.Scatter(x=d.time, y=d[col], line=dict(color=color, width=2)))
+    f.update_layout(title=title, height=height, margin=dict(l=10, r=10, t=40, b=10),
+                    paper_bgcolor="white", plot_bgcolor="white", font_color="#14283F", uirevision=col)
+    f.update_yaxes(gridcolor="#E9EEF2")
+    st.plotly_chart(f, use_container_width=True, theme=None, key=f"{page}-{col}")
+
+def gauge(score):
+    zone, color = zone_of(score)
+    f = go.Figure(go.Pie(values=[score, 100-score], hole=.82, sort=False, direction="clockwise",
+                         marker_colors=[color, "#E3EFEC"], textinfo="none", hoverinfo="skip"))
+    f.update_layout(height=220, showlegend=False, margin=dict(l=5, r=5, t=5, b=5), paper_bgcolor="white",
+                    annotations=[dict(text=f"<b>{int(score)}</b><br><span style='font-size:13px'>{zone}</span>",
+                                      showarrow=False, font=dict(size=42, color="#14283F"))])
+    st.plotly_chart(f, use_container_width=True, theme=None, key=f"{page}-gauge")
+
+def overview(d, r):
+    s = store.settings()
+    a, *cols = st.columns([1.6, 1, 1, 1])
+    with a.container(border=True): gauge(r["score"])
+    ok = {"co2": r["co2"] <= s["co2_max"], "temp": s["temp_min"] <= r["temp"] <= s["temp_max"],
+          "hum": s["hum_min"] <= r["hum"] <= s["hum_max"]}
+    for col, (k, (name, unit, color)), comfort in zip(cols, PARAMS.items(), compute_focus(r["co2"], r["temp"], r["hum"])[1:]):
+        with col:
+            st.metric(f"{name} ({unit})", f"{r[k]:.1f}" if k == "temp" else f"{r[k]:.0f}")
+            st.caption(("🟢 In target" if ok[k] else "🟠 Out of target") + f" · comfort {comfort:.0f}/100")
+            chart(d.tail(60), k, "", color, 120)
+    left, right = st.columns([2.2, 1])
+    with left: chart(d.tail(1800), "score", "Focus Score, recent readings", "#0D9488")
+    with right.container(border=True):
+        name, val, tip = advice(r)[0]
+        st.subheader("Keep the good air flowing" if r["score"] >= 80 else f"Check {name}")
+        st.write("Conditions are suitable. No action needed." if r["score"] >= 80 else tip)
+        for label, target in [("All recommendations", "Recommendations"), ("Sessions", "Environmental sessions")]:
+            if st.button(label): st.session_state.goto = target; st.rerun()
+    st.subheader("Latest readings")
+    st.dataframe(d.tail(8).iloc[::-1][["time", "device_id", "co2", "temp", "hum", "score"]].round(1), hide_index=True, use_container_width=True)
+
+def analytics(d, r):
+    d = history(RANGES[st.radio("Time range", list(RANGES), index=1, horizontal=True, key="range")])
+    if d.empty: return st.info("No readings in this range.")
+    for k, (name, unit, color) in PARAMS.items(): chart(d, k, f"{name} ({unit})", color)
+    st.subheader("Time in each zone")
+    st.bar_chart(d.score.map(lambda x: zone_of(x)[0]).value_counts(normalize=True) * 100)
+    st.dataframe(d[["time", "co2", "temp", "hum", "score"]].tail(200).iloc[::-1].round(1), hide_index=True, use_container_width=True)
+
+def analysis(d, r):
+    a, b = st.columns([1, 2])
+    with a: gauge(r["score"])
+    scores = compute_focus(r["co2"], r["temp"], r["hum"])[1:]
+    with b:
+        st.table(pd.DataFrame([{"Parameter": p[0], "Comfort score": f"{v:.1f}", "Weight": f"{w:.0%}", "Contribution": f"{v*w:.1f}"}
+                 for p, v, w in zip(PARAMS.values(), scores, (W_CO2, W_TEMP, W_HUM))]).set_index("Parameter"))
+        st.code("Focus Score = 0.5×CO2_score + 0.3×Temperature_score + 0.2×Humidity_score")
+        st.caption("Each reading is converted to 0–100 by straight-line interpolation between fixed points, then weighted. "
+                   "Zones: Optimal ≥80, Acceptable ≥60, Degraded ≥35, otherwise Poor.")
+    chart(d.tail(1800), "score", "Focus Score history", "#0D9488")
+
+def recommendations(d, r):
+    if r["score"] >= 80: st.success("Conditions are in the Optimal zone. No action needed.")
+    for i, (name, val, tip) in enumerate(advice(r)):
+        with st.container(border=True):
+            st.subheader(f"{name}: {val:.0f}/100" + (" (weakest)" if i == 0 else ""))
+            st.write(tip if val < 100 else "Within the best range. Keep current conditions.")
+
+def sessions(d, r):
+    active = store.get(f"active_{src}")
+    if active:
+        st.info(f"Recording '{active['name']}' since {fmt(active['start'])}")
+        if st.button("End session"):
+            store.put(f"sessions_{src}", store.get(f"sessions_{src}", []) + [{**active, "end": time.time()}])
+            store.put(f"active_{src}", None); st.rerun()
+    else:
+        name = st.text_input("Session name", "Study session")
+        if st.button("Start session", type="primary"):
+            store.put(f"active_{src}", {"name": name, "start": time.time()}); st.rerun()
+    everything = history()
+    for i, s in reversed(list(enumerate(store.get(f"sessions_{src}", [])))):
+        x = everything[everything.ts.between(s["start"], s["end"])]
+        if x.empty: continue
+        with st.expander(f"{s['name']} · {fmt(s['start'])}"):
+            for col, (k, n) in zip(st.columns(4), [("score","Focus Score"),("co2","CO₂ ppm"),("temp","Temp °C"),("hum","Humidity %")]):
+                col.metric(f"Average {n}", f"{x[k].mean():.1f}")
+            st.download_button("Export CSV", x.drop(columns="time").to_csv(index=False), f"session_{i+1}.csv", key=f"dl{i}")
+    st.download_button("Export all readings (CSV)", everything.drop(columns="time").to_csv(index=False), f"facet_{src}.csv")
+
+def alerts(d, r):
+    a = store.rows("SELECT * FROM alerts WHERE source=:s ORDER BY ts DESC LIMIT 200", s=src)
+    open_ = [x for x in a if x["cleared"] is None]
+    st.metric("Active alerts", len(open_))
+    for x in open_: st.warning(f"{x['kind']} since {fmt(x['ts'])} (triggered at {x['value']:.0f})")
+    if st.button("Acknowledge all"): store.run("UPDATE alerts SET ack=1 WHERE source=:s", s=src); st.rerun()
+    st.dataframe([{"Time": fmt(x["ts"]), "Alert": x["kind"], "Value": round(x["value"], 1),
+                   "Status": "Active" if x["cleared"] is None else f"Cleared {fmt(x['cleared'])}",
+                   "Acknowledged": bool(x["ack"])} for x in a], use_container_width=True)
+
+def health(d, r):
+    s, hb = store.settings(), store.get("heartbeat")
+    age = time.time() - r["ts"] if r else None
+    a, b, c = st.columns(3)
+    if src == "sim":
+        a.metric("Device", "Simulated"); b.metric("MQTT", "Not used")
+    else:
+        a.metric("Device", "Receiving" if age is not None and age <= s["stale_after"] else "Not receiving")
+        live = hb and time.time() - hb["ts"] < 10
+        b.metric("MQTT broker", ("Connected" if hb["connected"] else "Disconnected") if live else "Receiver not running")
+    c.metric("Data age", f"{age:.0f} s" if age is not None else "No data")
+    if r: st.json({"device_id": r["device_id"], "last_reading": fmt(r["ts"]), "co2": round(r["co2"]),
+                   "temperature": round(r["temp"], 1), "humidity": round(r["hum"], 1)})
+    st.metric("Readings in last 24 hours", len(d))
+
+def settings_page():
+    s = store.settings()
+    with st.form("cfg"):
+        st.caption("Thresholds control alerts and 'In target' labels only. The Focus Score formula is fixed.")
+        n = {"co2_max": st.number_input("Maximum CO₂ (ppm)", 400, 5000, s["co2_max"]),
+             "temp_min": st.number_input("Minimum temperature (°C)", 0.0, 60.0, s["temp_min"]),
+             "temp_max": st.number_input("Maximum temperature (°C)", 0.0, 60.0, s["temp_max"]),
+             "hum_min": st.number_input("Minimum humidity (%)", 0, 100, s["hum_min"]),
+             "hum_max": st.number_input("Maximum humidity (%)", 0, 100, s["hum_max"]),
+             "alerts_on": st.checkbox("Record alerts", s["alerts_on"]),
+             "device_id": st.text_input("Device ID", s["device_id"]),
+             "room": st.text_input("Room", s["room"]),
+             "stale_after": st.number_input("Mark device offline after (seconds)", 4, 120, s["stale_after"])}
+        if st.form_submit_button("Save settings"):
+            if n["temp_min"] >= n["temp_max"] or n["hum_min"] >= n["hum_max"]: st.error("Each minimum must be below its maximum.")
+            else:
+                store.put("settings", n)
+                if not n["alerts_on"]: store.run("UPDATE alerts SET cleared=:t WHERE cleared IS NULL", t=time.time())
+                st.success("Settings saved")
+
+VIEWS = dict(zip(PAGES, [overview, analytics, analysis, recommendations, sessions, alerts, health]))
+
+@st.fragment(run_every=2)
+def feed():  # keeps simulation and recording running on every page
+    if src == "sim": simulate()
+
+def body():
+    s = store.settings()
+    d = history(86400)
+    r = d.iloc[-1].to_dict() if len(d) else None
+    if src == "sim": st.info("Simulated data. No hardware is connected.")
+    elif not r or time.time() - r["ts"] > s["stale_after"]: st.error("No live hardware data. Any values shown are old.")
+    else: st.success(f"Live hardware data from {r['device_id']}")
+    st.caption(s["room"])
+    if r is None and page != "Device health": return st.write("No readings in the last 24 hours.")
+    VIEWS[page](d, r)
+
+feed()
+st.title(page)
+if page == "Settings": settings_page()
+elif page == "Environmental sessions": body()  # no auto-refresh, so typing is not interrupted
+else: st.fragment(run_every=2)(body)()
+st.caption("An environmental suitability indicator. It does not measure cognition or give clinical advice.")
