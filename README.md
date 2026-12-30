@@ -30,3 +30,9 @@ Set `DATABASE_URL=postgresql://user:pass@host:5432/facet` for both the dashboard
 2. Add `DATABASE_URL = "..."` as a top-level secret pointing to hosted PostgreSQL. Without it, history is lost on restarts.
 3. The cloud app does not run the receiver. Run `mqtt_receiver.py` on your PC or a server with the same `DATABASE_URL`.
 All visitors share the same data and settings; there is no login.
+
+## Machine learning
+- Retrain: `python train_model.py` (writes trained_model.pkl and evaluation_results.json). Notebook: model_training.ipynb (also needs jupyter and matplotlib).
+- Open the **Machine learning** page. It uses the latest reading of the selected data source.
+- Deploy: upload all new files, keeping the `data/` folder, then reboot the app.
+- Wemos readings arrive by MQTT, mqtt_receiver.py stores them as co2, temp, hum, and the page passes the latest to the model in ppm, °C and %RH. No model change is needed, but test it on your own observed labels.
